@@ -1,9 +1,41 @@
 version: 2
 updates:
+# Website. Minor and patch updates come in one pull request. Major ones come
+# separately, except for packages that must be upgraded together.
+- package-ecosystem: npm
+  directory: /web
+  schedule:
+    interval: weekly
+  # Wait a few days before proposing a new release. Security updates don't wait.
+  cooldown:
+    default-days: 7
+  groups:
+    npm-minor-and-patch:
+      patterns: ['*']
+      update-types: [minor, patch]
+    react-major:
+      patterns: [react, react-dom]
+      update-types: [major]
+    vite-major:
+      patterns: [vite, '@vitejs/*']
+      update-types: [major]
+    npm-security:
+      applies-to: security-updates
+      patterns: ['*']
+
+- package-ecosystem: terraform
+  directory: /terraform
+  schedule:
+    interval: weekly
+  cooldown:
+    default-days: 7
+
 - package-ecosystem: github-actions
   directory: /
   schedule:
     interval: weekly
+  cooldown:
+    default-days: 7
   groups:
     github-actions:
       patterns: ['*']
