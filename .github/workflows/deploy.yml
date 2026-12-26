@@ -1,0 +1,208 @@
+name: 'Deploy'
+
+on:
+  push:
+    branches:
+    - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'What to deploy'
+        type: choice
+        options: [web, terraform, both]
+        default: web
+
+# One deploy at a time, and never interrupt one
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  changes:
+    name: 'Detect changes'
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      web: ${{ steps.changes.outputs.web }}
+      terraform: ${{ steps.changes.outputs.terraform }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    # Compares with the last successful deploy rather than the previous commit,
+    # so that changes from a failed or cancelled deploy are picked up by the next one.
+    - name: Detect changes
+      id: changes
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        TARGET: ${{ inputs.target }}
+        BEFORE: ${{ github.event.before }}
+      run: |
+        if [ "$EVENT" = workflow_dispatch ]; then
+          web=false; terraform=false
+          case "$TARGET" in
+            web) web=true ;;
+            terraform) terraform=true ;;
+            both) web=true; terraform=true ;;
+          esac
+        else
+          # Manual runs are ignored: they may have deployed only one of the two
+          base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty')
+          base=${base:-$BEFORE}
+          echo "Comparing with $base"
+          git cat-file -e "$base^{commit}"
+          if git diff --quiet "$base" HEAD -- web; then web=false; else web=true; fi
+          if git diff --quiet "$base" HEAD -- terraform; then terraform=false; else terraform=true; fi
+        fi
+        echo "web=$web" | tee -a "$GITHUB_OUTPUT"
+        echo "terraform=$terraform" | tee -a "$GITHUB_OUTPUT"
+
+  terraform:
+    name: 'Apply Terraform'
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_VAR_bucket_name: ${{ secrets.AWS_S3_BUCKET }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      with:
+        role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+        aws-region: eu-west-1
+        mask-aws-account-id: true
+
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: '1.17.3'
+        terraform_wrapper: false
+
+    - name: terraform init
+      env:
+        STATE_BUCKET: ${{ secrets.S3_TERRAFORM_BUCKET }}
+        STATE_KEY: ${{ secrets.S3_TERRAFORM_STATE_KEY }}
+      run: terraform init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=$STATE_KEY"
+
+    - run: terraform plan -input=false -out=tfplan
+
+    - run: terraform apply -input=false tfplan
+
+  # Separate from the deploy job so that npm packages never run with AWS access
+  build-web:
+    name: 'Build web'
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+
+    - run: npm ci
+
+    - run: npm run build
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: web
+        path: web/build
+        if-no-files-found: error
+        retention-days: 7
+
+  deploy-web:
+    name: 'Deploy web'
+    needs: [terraform, build-web]
+    # Terraform is skipped when it has no changes, but must not have failed
+    if: >-
+      !cancelled()
+      && needs.build-web.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.terraform.result)
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://blindtest.antoinedelia.fr
+    permissions:
+      id-token: write
+    env:
+      BUCKET: ${{ secrets.AWS_S3_BUCKET }}
+      SITE: https://blindtest.antoinedelia.fr
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: web
+        path: dist
+
+    - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      with:
+        role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+        aws-region: eu-west-1
+        mask-aws-account-id: true
+
+    # Files in assets/ have a content hash in their name, so they never change.
+    # They go first, so that index.html never points to a missing file.
+    - name: Upload assets
+      run: aws s3 cp dist/assets "s3://$BUCKET/assets" --recursive --no-progress --cache-control "public, max-age=31536000, immutable"
+
+    # no-cache: browsers keep a copy, but check that it is current before using it
+    - name: Upload other files
+      run: aws s3 cp dist "s3://$BUCKET" --recursive --no-progress --exclude "assets/*" --cache-control "no-cache"
+
+    # Everything was just uploaded, so this only deletes
+    - name: Delete old files
+      run: aws s3 sync dist "s3://$BUCKET" --delete --size-only --no-progress
+
+    - name: Invalidate CloudFront cache
+      run: |
+        id=$(aws cloudfront list-distributions --output text \
+          --query "DistributionList.Items[?Origins.Items[0].Id=='$BUCKET'].Id | [0]")
+        if [ -z "$id" ] || [ "$id" = None ]; then
+          echo "::error::No CloudFront distribution found for the bucket"
+          exit 1
+        fi
+        aws cloudfront create-invalidation --distribution-id "$id" --paths "/*" --query Invalidation.Status --output text
+
+    - name: Check the live site
+      run: |
+        script=$(grep -oE '/assets/index-[^"]+\.js' dist/index.html | head -n 1)
+        [ -n "$script" ]
+        for _ in $(seq 30); do
+          if curl -fsS --max-time 10 "$SITE/" | grep -qF "$script"; then
+            # Checks the script itself too, a page alone would show nothing interactive
+            type=$(curl -fsS --max-time 10 -o /dev/null -w '%{content_type}' "$SITE$script")
+            echo "$SITE serves $script ($type)"
+            [[ "$type" == *javascript* ]] && exit 0
+          fi
+          sleep 10
+        done
+        echo "::error::$SITE does not serve the new version"
+        exit 1

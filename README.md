@@ -96,6 +96,10 @@ Once the application is running:
 5.  Select the correct song title from the four options. Try to be as fast as you can!
 6.  After 10 rounds, your final score will be displayed.
 
+## ☁️ Deployment
+
+The site is a private S3 bucket behind CloudFront, managed with Terraform in `terraform/`. Pushing to `main` applies the infrastructure and deploys the website, if they changed. Both can also be deployed by hand from the "Deploy" workflow.
+
 ## 📜 License
 
 Distributed under the MIT License. See `LICENSE` for more information.
