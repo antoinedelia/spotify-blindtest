@@ -1,0 +1,114 @@
+name: 'CI'
+
+on:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  # The web and terraform jobs always run and need no AWS access, so they can be
+  # required to merge, including on pull requests from Dependabot and forks.
+  web:
+    name: 'Web build'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: web/package-lock.json
+
+    - run: npm ci
+
+    - run: npm run build
+
+  terraform:
+    name: 'Terraform validate'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+
+    # HEAD is the merge commit of the pull request, HEAD^1 is its target branch
+    # Changes to this workflow count too, so that they get tested by a plan
+    - name: Detect Terraform changes
+      id: changes
+      run: |
+        if git diff --quiet HEAD^1 HEAD -- . ../.github/workflows/ci.yml; then changed=false; else changed=true; fi
+        echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
+
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: '1.17.3'
+        terraform_wrapper: false
+
+    - run: terraform fmt -check -recursive
+
+    - run: terraform init -backend=false -input=false
+
+    - run: terraform validate
+
+  terraform-plan:
+    name: 'Terraform plan'
+    needs: terraform
+    # Dependabot and forks can't access the AWS secrets
+    if: >-
+      needs.terraform.outputs.changed == 'true'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    # Not in the production environment: that would give it the deploy role
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      TF_VAR_bucket_name: ${{ secrets.AWS_S3_BUCKET }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      with:
+        role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+        aws-region: eu-west-1
+        mask-aws-account-id: true
+
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: '1.17.3'
+        terraform_wrapper: false
+
+    - name: terraform init
+      env:
+        STATE_BUCKET: ${{ secrets.S3_TERRAFORM_BUCKET }}
+        STATE_KEY: ${{ secrets.S3_TERRAFORM_STATE_KEY }}
+      run: terraform init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=$STATE_KEY"
+
+    # No lock: the plan role is read-only, and a run cancelled by a new push would leave the state locked
+    - run: terraform plan -input=false -lock=false
