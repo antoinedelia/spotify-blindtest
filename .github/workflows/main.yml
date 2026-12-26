@@ -3,7 +3,9 @@ name: Deploy the infrastructure and the website
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
+# The deploy role is defined in the aws-iam repository and only usable from main.
 jobs:
   deploy-infra:
     name: Deploy AWS Infrastructure
@@ -15,7 +17,7 @@ jobs:
       working-directory: 'infra'
       cdk-outputs-artifact-name: ${{ vars.CDK_OUTPUT_ARTIFACT_NAME }}
     secrets:
-      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
 
   prepare-deploy-inputs:
     name: Prepare Deployment Inputs
@@ -60,4 +62,4 @@ jobs:
       s3-bucket-name: ${{ needs.prepare-deploy-inputs.outputs.s3-bucket-name }}
       cloudfront-distribution-id: ${{ needs.prepare-deploy-inputs.outputs.cloudfront-distribution-id }}
     secrets:
-      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
